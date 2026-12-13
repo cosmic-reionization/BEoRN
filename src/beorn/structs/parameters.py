@@ -178,7 +178,23 @@ class SourceParameters:
     integrates back to ``solver.z_source_start``.
     """
 
+    #BLACK HOLE PARAMETERS
+    BH_factor: float = 1.0
+    """Prefactor for the black hole contribution to the X-ray emission. 1.0 is the default value, which corresponds to the fiducial model.  """
 
+    HMXB_factor: float = 1.0
+    """Prefactor for the high-mass X-ray binary contribution to the X-ray emission. 1.0 is the default value, which corresponds to the fiducial model.  """
+
+    f0: float = 0.1
+    """eddington ratio for the black hole accretion. 0.1 is the default value, which corresponds to the fiducial model.  """
+
+    p_merge: float = 0.5
+
+    xi: float = 0.01
+
+    M_seed: float = 100
+
+    stellar_seeding_threshold: float = 1e6
 
 @dataclass(slots = True)
 class SolverParameters:
