@@ -45,10 +45,8 @@ def define_norm_cbar_label(data: np.ndarray, quantity: str) -> tuple:
 
 def plot_lightcone(lightcone: Lightcone, ax: plt.Axes, description: str, slice_number: int = None) -> None:
     lbox = lightcone.parameters.simulation.Lbox
-    redshifts = 1 / lightcone.redshifts - 1
 
     logger.debug(f"Lightcone dynamic range is {lightcone.data.min():.2e} to {lightcone.data.max():.2e}")
-    # the lightcone.redshifts are actually scale factors, so we need to convert them
 
     if slice_number is None:
         slice_number = lightcone.data.shape[0] // 2
@@ -70,16 +68,8 @@ def plot_lightcone(lightcone: Lightcone, ax: plt.Axes, description: str, slice_n
     # show the description as white text in the top left corner
     ax.text(0.02, 0.1, description, color='white', fontweight="bold", transform=ax.transAxes)
 
-    ax.set_xlabel('a')
-    ax.set_ylabel('L (Mpc)')
-
-    # Add a secondary x-axis to show the redshifts
-    ax2 = ax.twiny()
-    ax2.set_xlim(redshifts[0], redshifts[-1])
-    redshift_ticks = np.linspace(redshifts[0], redshifts[-1], 10, endpoint=True)
-    ax2.set_xticks(redshift_ticks, labels=np.round(redshift_ticks, 2))
-    ax2.set_xlabel("z")
-    # ax2.tick_params()
+    ax.set_xlabel('z')
+    ax.set_ylabel(r'L [$h^{-1}$ cMpc]')
 
     # Plot the colorbar directly
     cbar = plt.colorbar(im, ax=ax)
