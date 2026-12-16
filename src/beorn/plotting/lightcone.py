@@ -43,7 +43,13 @@ def define_norm_cbar_label(data: np.ndarray, quantity: str) -> tuple:
     return norm, cmap, label
 
 
-def plot_lightcone(lightcone: Lightcone, ax: plt.Axes, description: str, slice_number: int = None) -> None:
+def plot_lightcone(lightcone: Lightcone, ax: plt.Axes, description: str, slice_number: int = None, slice_data: np.ndarray = None) -> None:
+    """Plot one 2D slice (y against redshift) of a lightcone.
+
+    By default the axial slice ``lightcone.data[slice_number]`` is shown. Pass ``slice_data``
+    (shape (Ncell, n_los), e.g. from ``Lightcone.oblique_slice``) to plot that array instead,
+    with the same axes, colour map and normalisation rules.
+    """
     lbox = lightcone.parameters.simulation.Lbox
 
     logger.debug(f"Lightcone dynamic range is {lightcone.data.min():.2e} to {lightcone.data.max():.2e}")
@@ -51,15 +57,18 @@ def plot_lightcone(lightcone: Lightcone, ax: plt.Axes, description: str, slice_n
     if slice_number is None:
         slice_number = lightcone.data.shape[0] // 2
 
-    norm, cmap, label = define_norm_cbar_label(lightcone.data[slice_number, ...], lightcone.quantity)
+    if slice_data is None:
+        slice_data = lightcone.data[slice_number, ...]
+
+    norm, cmap, label = define_norm_cbar_label(slice_data, lightcone.quantity)
 
     xi = np.tile(lightcone.redshifts, (lightcone.data.shape[1], 1))
     yi = np.tile(np.linspace(0, lbox, lightcone.data.shape[1]).reshape(-1, 1), (1, lightcone.redshifts.size))
     zj = (
-        lightcone.data[slice_number,1:,1:] +
-        lightcone.data[slice_number,1:,:-1] +
-        lightcone.data[slice_number,:-1,1:] +
-        lightcone.data[slice_number,:-1,:-1]
+        slice_data[1:,1:] +
+        slice_data[1:,:-1] +
+        slice_data[:-1,1:] +
+        slice_data[:-1,:-1]
     ) / 4
 
     logger.debug(f"Plotting slice {slice_number} with {xi.shape=} x {yi.shape=} x {zj.shape=}")
