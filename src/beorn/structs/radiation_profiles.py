@@ -47,6 +47,20 @@ class RadiationProfiles(BaseStruct):
     r_grid_cell: np.ndarray
     """radial grid of the profiles"""
 
+    # --- black holes (optional; None when BHs are switched off or for legacy numerics) ---
+    rho_xray_BH: np.ndarray = None
+    """BH X-ray profile, shape (r, M_BH, z)"""
+
+    rho_heat_BH: np.ndarray = None
+    """BH heating profile, shape (r, M_BH, z)"""
+
+    M_BH_grid: np.ndarray = None
+    """BH masses [Msun/h] of the M_BH axis of the BH profiles: the mass at the painted redshift."""
+
+    BH_emission_z: np.ndarray = None
+    """History-based BH profiles: redshifts of the emission-time nodes of the second axis of
+    rho_heat_BH, which is then the heating per erg/s emitted around each node (M_BH_grid is None)."""
+
 
     def profiles_of_halo_bin(self, z_index: int, alpha_index: slice, mass_index:slice) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Return the three core profiles for a halo bin.
@@ -66,6 +80,9 @@ class RadiationProfiles(BaseStruct):
             self.rho_heat[:, mass_index, alpha_index, z_index].copy(),
         )
 
+    def profile_of_BH_bin(self, z_index: int, bh_index: int) -> np.ndarray:
+        """Return the BH heating profile (along ``r_grid_cell``) of BH-mass node ``bh_index``."""
+        return self.rho_heat_BH[:, bh_index, z_index].copy()
 
     def validate(self):
         """Check all profile arrays for NaN/Inf values.
@@ -81,6 +98,19 @@ class RadiationProfiles(BaseStruct):
         assert np.all(np.isfinite(self.rho_alpha)), "rho_alpha contains invalid values"
         assert np.all(np.isfinite(self.R_bubble)), "R_bubble contains invalid values"
         assert np.all(np.isfinite(self.r_lyal)), "r_lyal contains invalid values"
+        if self.rho_heat_BH is not None:
+            if self.BH_emission_z is not None:                  # history-based BH profiles
+                axis = np.asarray(self.BH_emission_z)
+                assert axis.ndim == 1 and np.all(np.diff(axis) < 0), "BH_emission_z must decrease (high z first)"
+            else:
+                axis = self.M_BH_grid
+                assert axis is not None and axis.ndim == 1, "M_BH_grid missing or not 1D"
+                assert np.all(np.diff(axis) > 0), "M_BH_grid must be strictly increasing"
+            expected = (self.r_grid_cell.size, axis.size, self.z_history.size)
+            assert self.rho_heat_BH.shape == expected, f"rho_heat_BH shape {self.rho_heat_BH.shape} != {expected}"
+            assert self.rho_xray_BH.shape == expected, f"rho_xray_BH shape {self.rho_xray_BH.shape} != {expected}"
+            assert np.all(np.isfinite(self.rho_heat_BH)), "rho_heat_BH contains invalid values"
+            assert np.all(np.isfinite(self.rho_xray_BH)), "rho_xray_BH contains invalid values"
 
     def __post_init__(self):
         BaseStruct.__post_init__(self)
@@ -136,6 +166,20 @@ class RadiationProfilesFStarGrid(BaseStruct):
     r_grid_cell: np.ndarray
     """Radial grid of the profiles."""
 
+    # --- black holes (optional; None when BHs are switched off or for legacy numerics) ---
+    rho_xray_BH: np.ndarray = None
+    """BH X-ray profile, shape (r, M_BH, z)"""
+
+    rho_heat_BH: np.ndarray = None
+    """BH heating profile, shape (r, M_BH, z)"""
+
+    M_BH_grid: np.ndarray = None
+    """BH masses [Msun/h] of the M_BH axis of the BH profiles: the mass at the painted redshift."""
+
+    BH_emission_z: np.ndarray = None
+    """History-based BH profiles: redshifts of the emission-time nodes (see RadiationProfiles)."""
+
+
     def profiles_of_halo_bin(
         self,
         z_index: int,
@@ -162,6 +206,10 @@ class RadiationProfilesFStarGrid(BaseStruct):
             self.rho_heat[:, mass_index, alpha_index, f_st_index, z_index].copy(),
         )
 
+    def profile_of_BH_bin(self, z_index: int, bh_index: int) -> np.ndarray:
+        """Return the BH heating profile (along ``r_grid_cell``) of BH-mass node ``bh_index``."""
+        return self.rho_heat_BH[:, bh_index, z_index].copy()
+
     def validate(self):
         """Check all profile arrays for NaN/Inf values."""
         assert np.all(np.isfinite(self.rho_xray)), "rho_xray contains invalid values"
@@ -169,6 +217,19 @@ class RadiationProfilesFStarGrid(BaseStruct):
         assert np.all(np.isfinite(self.rho_alpha)), "rho_alpha contains invalid values"
         assert np.all(np.isfinite(self.R_bubble)), "R_bubble contains invalid values"
         assert np.all(np.isfinite(self.r_lyal)), "r_lyal contains invalid values"
+        if self.rho_heat_BH is not None:
+            if self.BH_emission_z is not None:                  # history-based BH profiles
+                axis = np.asarray(self.BH_emission_z)
+                assert axis.ndim == 1 and np.all(np.diff(axis) < 0), "BH_emission_z must decrease (high z first)"
+            else:
+                axis = self.M_BH_grid
+                assert axis is not None and axis.ndim == 1, "M_BH_grid missing or not 1D"
+                assert np.all(np.diff(axis) > 0), "M_BH_grid must be strictly increasing"
+            expected = (self.r_grid_cell.size, axis.size, self.z_history.size)
+            assert self.rho_heat_BH.shape == expected, f"rho_heat_BH shape {self.rho_heat_BH.shape} != {expected}"
+            assert self.rho_xray_BH.shape == expected, f"rho_xray_BH shape {self.rho_xray_BH.shape} != {expected}"
+            assert np.all(np.isfinite(self.rho_heat_BH)), "rho_heat_BH contains invalid values"
+            assert np.all(np.isfinite(self.rho_xray_BH)), "rho_xray_BH contains invalid values"
 
     def __post_init__(self):
         BaseStruct.__post_init__(self)

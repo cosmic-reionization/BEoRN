@@ -25,6 +25,7 @@ from ..astro import f_Xh, f_star_Halo, eps_xray
 from .helpers import (Ngdot_ion, rho_alpha_profile, rho_alpha_profile_direct, cum_optical_depth,
                       emission_history_interpolator, emission_rate_fn)
 from .massaccretion import mass_accretion, trajectory_at
+from .black_holes import sed_shape_BH, BH_xray_luminosity, BH_efold_time, cosmic_time as bh_cosmic_time
 from copy import deepcopy
 logger = logging.getLogger(__name__)
 try:
@@ -43,6 +44,31 @@ def _profile_integrator(parameters) -> str:
     """v2 lookback-integral scheme: 'direct' (step B, default) or 'loop' (first v2 version)."""
     return getattr(parameters.solver, "profile_integrator", "loop")
 
+def _bh_history_mode(parameters) -> bool:
+    """True when the BH profiles are emission-time kernels (source.BH_emission_redshifts set)."""
+    return getattr(parameters.source, "BH_emission_redshifts", None) is not None
+
+
+def _bh_emission_z(parameters) -> np.ndarray:
+    """Emission-node redshifts, sorted from high to low z (i.e. increasing in time)."""
+    z = np.unique(np.asarray(parameters.source.BH_emission_redshifts, dtype=float))[::-1]
+    if z.size < 2:
+        raise ValueError("source.BH_emission_redshifts needs at least two redshifts.")
+    return z
+
+
+def _hat_weights(t, nodes):
+    """Linear-interpolation weights of times ``t`` on increasing time ``nodes``: (len(t), len(nodes)).
+    A luminosity known at the nodes, L(t) = sum_j L_j hat_j(t), is linear between them; nothing
+    is emitted before the first or after the last node."""
+    t = np.asarray(t, dtype=float)
+    W = np.zeros((t.size, nodes.size))
+    j = np.clip(np.searchsorted(nodes, t, side="right") - 1, 0, nodes.size - 2)
+    w = np.clip((t - nodes[j]) / (nodes[j + 1] - nodes[j]), 0.0, 1.0)
+    inside = np.flatnonzero((t >= nodes[0]) & (t <= nodes[-1]))
+    W[inside, j[inside]] = 1.0 - w[inside]
+    W[inside, j[inside] + 1] = w[inside]
+    return W
 
 class RadiationProfileSolver:
     """Compute radiation, heating and ionization profiles around sources.
@@ -215,8 +241,9 @@ class RadiationProfileSolver:
             rho_xray = self.rho_xray(self.r_grid, x_e)
             rho_heat = self.rho_heat(rho_xray)
             rho_alpha = rho_alpha_profile(self.parameters, self.z_bins, r_lyal, halo_mass, halo_mass_derivative)
+            rho_xray_BH = rho_heat_BH = None      # BH profiles only exist for v2 numerics
         else:
-            r_bubble, rho_xray, rho_heat, rho_alpha = self._continuous_profiles(self.parameters, r_lyal)
+            r_bubble, rho_xray, rho_heat, rho_alpha, rho_xray_BH, rho_heat_BH = self._continuous_profiles(self.parameters, r_lyal)
         logger.debug(f"Results have shapes: {rho_xray.shape=}, {rho_heat.shape=}, {r_bubble.shape=}, {r_lyal.shape=}, {rho_alpha.shape=}")
 
         return RadiationProfiles(
@@ -225,13 +252,20 @@ class RadiationProfileSolver:
             halo_mass_bins = halo_mass_bins,
             rho_xray = rho_xray,
             rho_heat = rho_heat,
+            rho_xray_BH = rho_xray_BH,
+            rho_heat_BH = rho_heat_BH,
+            M_BH_grid = None if rho_heat_BH is None or _bh_history_mode(self.parameters) else self._bh_mass_grid(self.parameters),
+            BH_emission_z = _bh_emission_z(self.parameters) if rho_heat_BH is not None and _bh_history_mode(self.parameters) else None,
             rho_alpha = rho_alpha,
             R_bubble = r_bubble,
             r_lyal = r_lyal,
             r_grid_cell = self.r_grid,
         )
 
-
+    def _bh_mass_grid(self, parameters: Parameters) -> np.ndarray:
+        """Nodes (BH mass at the painted redshift, Msun/h) at which the BH profiles are computed."""
+        src = parameters.source
+        return np.logspace(np.log10(src.M_seed), np.log10(src.M_BH_max), int(src.n_BH_bins))
 
     # ------------------------------------------------------------------------------------
     # v2 numerics (solver.numerics == 'v2'): continuous source onset
@@ -254,7 +288,7 @@ class RadiationProfileSolver:
         alphas = parameters.solver.halo_mass_accretion_alpha_bin_centers
         z_ref = self._z_ref()
         r_bubble = self._R_bubble_continuous(parameters, m_ref, alphas, z_ref)
-        rho_xray, rho_heat = self._xray_and_heat_continuous(parameters, m_ref, alphas, z_ref)
+        rho_xray, rho_heat,rho_xray_BH, rho_heat_BH = self._xray_and_heat_continuous(parameters, m_ref, alphas, z_ref)
         rate = emission_rate_fn(parameters, m_ref, alphas, z_ref)
         if _profile_integrator(parameters) == 'direct':
             rho_alpha = rho_alpha_profile_direct(parameters, self.z_bins, r_lyal, rate, m_ref.size, alphas.size)
@@ -262,7 +296,7 @@ class RadiationProfileSolver:
             halo_mass, halo_mass_derivative = mass_accretion(parameters, self.z_bins, m_ref, alphas)
             rho_alpha = rho_alpha_profile(parameters, self.z_bins, r_lyal, halo_mass, halo_mass_derivative,
                                           rate_fn=rate)
-        return r_bubble, rho_xray, rho_heat, rho_alpha
+        return r_bubble, rho_xray, rho_heat, rho_alpha, rho_xray_BH, rho_heat_BH
 
     def _R_bubble_continuous(self, parameters: Parameters, m_ref, alphas, z_ref) -> np.ndarray:
         """Ionized-bubble radius by an exponential integrator (v2).
@@ -328,16 +362,21 @@ class RadiationProfileSolver:
         step = max(1, int(chunk_bytes // max(per_alpha, 1)))
         rho_xray = np.zeros((n_r, n_m, n_a, self.z_bins.size))
         rho_heat = np.zeros_like(rho_xray)
+        rho_xray_BH = rho_heat_BH = None
         for a0 in range(0, n_a, step):
             sl = slice(a0, min(n_a, a0 + step))
             rate = emission_rate_fn(parameters, m_ref, alphas[sl], z_ref)
             xray = self._rho_xray_direct if _profile_integrator(parameters) == 'direct' else self._rho_xray_on
-            x_int = xray(parameters, self.r_grid, z_int, xe, rate, n_m, sl.stop - sl.start,
+            x_int,x_int_BH = xray(parameters, self.r_grid, z_int, xe, rate, n_m, sl.stop - sl.start,
                          float(parameters.solver.xray_dz_prime))
             h_int = self._heat_quadrature(parameters, z_int, x_int)
             rho_xray[:, :, sl, :] = x_int[..., idx]
             rho_heat[:, :, sl, :] = h_int[..., idx]
-        return rho_xray, rho_heat
+            if x_int_BH is not None and rho_xray_BH is None:   # same for every alpha chunk, so do it once
+                h_int_BH = self._heat_quadrature(parameters, z_int, x_int_BH)
+                rho_xray_BH = x_int_BH[..., idx]            # (r, M_BH, z)
+                rho_heat_BH = h_int_BH[..., idx]
+        return rho_xray, rho_heat, rho_xray_BH, rho_heat_BH
 
     def _rho_xray_on(self, parameters: Parameters, rr, z_grid, xe, rate_fn, n_mass, n_alpha, dz_prime):
         """Same physics as :meth:`rho_xray`, on an arbitrary z grid with a given lookback-rate
@@ -377,7 +416,7 @@ class RadiationProfileSolver:
                 out[..., i] = f_Xh(xe[i]) / (4 * np.pi * (rr / (1 + z)) ** 2)[:, None, None] * heat / (cm_per_Mpc / h0) ** 2
         finally:
             self.parameters = original
-        return out
+        return out, None      # BH profiles are only implemented for profile_integrator='direct'
 
     # ---- vectorised variants of _rho_xray_on (fst_stochastic/docs/src_fix_plan_2026-10-01.md §10)
     # _rho_xray_direct is used when solver.profile_integrator == 'direct' (the v2 default);
@@ -385,12 +424,13 @@ class RadiationProfileSolver:
     # also holds the intermediate step A (frequency integral first, same sum reordered).
 
     def _xray_spectral_kernel(self, parameters: Parameters, z, z_star_i, dz_prime):
-        """Frequency-integrated kernel of the X-ray lookback integral at one redshift ``z``.
+        """Frequency-integrated kernels of the X-ray lookback integral at one redshift ``z``.
 
-        Returns ``(z_prime, rcom_prime, g)`` with
+        Returns ``(z_prime, rcom_prime, g, g_BH)`` with
         g(z') = trapz_nu[ pref(nu) exp(-tau(z, z', nu)) eps_X(nu (1+z')/(1+z)) ],
-        on the same lookback grid as :meth:`_rho_xray_on`. g does not depend on the halo
-        column, so the frequency integral is done once per z instead of once per column."""
+        on the same lookback grid as :meth:`_rho_xray_on`, and g_BH the same with the BH
+        spectrum per unit accretion rate. Neither depends on the halo or BH column, and the
+        optical depth (the expensive part) is shared by both."""
         Ob, h0 = parameters.cosmology.Ob, parameters.cosmology.h0
         Emin, Emax, NE = parameters.source.energy_cutoff_min_xray, parameters.source.energy_cutoff_max_xray, 50
         nb0 = rhoc0 * Ob / (m_p_in_Msun * h0)
@@ -402,11 +442,23 @@ class RadiationProfileSolver:
         rcom_prime = comoving_distance(z_prime, parameters) * h0
         tau_prime = cum_optical_depth(z_prime, nu * constants.h_eV_sec, parameters)
         nu_prime = nu[:, None] * ((1 + z_prime) / (1 + z))[None, :]
-        eps_X = eps_xray(nu_prime, parameters)
         pref = ((nH0 / nb0) * sigma_HI(nu * h_eV_sec) * (nu * h_eV_sec - E_HI)
                 + (nHe0 / nb0) * sigma_HeI(nu * h_eV_sec) * (nu * h_eV_sec - E_HeI))
-        g = trapezoid(pref[:, None] * np.exp(-tau_prime) * eps_X, nu, axis=0)
-        return z_prime, rcom_prime, g
+        att = pref[:, None] * np.exp(-tau_prime)                          # (NE, N')
+        g = trapezoid(att * eps_xray(nu_prime, parameters), nu, axis=0)
+        g_BH = trapezoid(att * sed_shape_BH(nu_prime, parameters), nu, axis=0)  # per erg/s of BH soft L_X
+        return z_prime, rcom_prime, g, g_BH
+
+    def _hat_weights(t, nodes):
+        """Linear-interpolation weights of times t on increasing time nodes: shape (len(t), len(nodes))."""
+        W = np.zeros((t.size, nodes.size))
+        j = np.clip(np.searchsorted(nodes, t, side="right") - 1, 0, nodes.size - 2)
+        w = np.clip((t - nodes[j]) / (nodes[j + 1] - nodes[j]), 0.0, 1.0)
+        inside = (t >= nodes[0]) & (t <= nodes[-1])          # nothing emits before the first node
+        rows = np.flatnonzero(inside)
+        W[rows, j[inside]] = 1.0 - w[inside]
+        W[rows, j[inside] + 1] = w[inside]
+        return W
 
     def _rho_xray_direct(self, parameters: Parameters, rr, z_grid, xe, rate_fn, n_mass, n_alpha, dz_prime,
                          chunk_elems: float = 5e7):
@@ -421,6 +473,18 @@ class RadiationProfileSolver:
         n_r, n_z = len(rr), len(z_grid)
         zr = np.full((n_z, n_r), np.nan)          # z'(r) per redshift; nan = beyond the lookback
         gr = np.zeros((n_z, n_r))
+        gr_BH = np.zeros((n_z, n_r))
+        history_mode = _bh_history_mode(parameters)
+        if history_mode:                                    # emission-time nodes, increasing in time
+            t_nodes = bh_cosmic_time(_bh_emission_z(parameters), parameters)
+            n_MBH = t_nodes.size
+        else:
+            M_BH_grid = self._bh_mass_grid(parameters)      # BH mass at the observed redshift [Msun]
+            n_MBH = M_BH_grid.size
+        M_seed = float(parameters.source.M_seed)
+        tau_BH = BH_efold_time(parameters)                  # [yr]
+        t_obs = bh_cosmic_time(np.asarray(z_grid, dtype=float), parameters)   # (n_z,) [yr]
+
         original = self.parameters
         self.parameters = parameters
         try:
@@ -428,22 +492,58 @@ class RadiationProfileSolver:
                 z_star_i = self._z_star_at(z)
                 if z > z_star_i:
                     continue
-                z_prime, rcom_prime, g = self._xray_spectral_kernel(parameters, z, z_star_i, dz_prime)
+                z_prime, rcom_prime, g, g_BH = self._xray_spectral_kernel(parameters, z, z_star_i, dz_prime)
                 inside = rr <= rcom_prime[-1]
                 zr[i, inside] = np.interp(rr[inside], rcom_prime, z_prime)
                 gr[i, inside] = np.interp(rr[inside], rcom_prime, g)
+                gr_BH[i, inside] = np.interp(rr[inside], rcom_prime, g_BH)
         finally:
             self.parameters = original
         geom = f_Xh(xe)[:, None] / (4 * np.pi * (rr[None, :] / (1 + z_grid[:, None])) ** 2) / (cm_per_Mpc / h0) ** 2
         weight = (geom * gr).ravel()                       # (z * r)
         zr = zr.ravel()
         valid = np.flatnonzero(np.isfinite(zr) & (weight != 0))
+        weight_BH = (geom * gr_BH).ravel()
+        valid_BH = np.flatnonzero(np.isfinite(zr) & (weight_BH != 0))   # same z'(r) as the stars
+
         out = np.zeros((n_mass, n_alpha, n_z * n_r))
+        out_BH = np.zeros((n_z * n_r, n_MBH))
         step = max(1, int(chunk_elems // max(1, n_mass * n_alpha)))
+
         for s in range(0, valid.size, step):
             sel = valid[s:s + step]
             out[..., sel] = rate_fn(zr[sel]) * weight[sel]
-        return np.moveaxis(out.reshape(n_mass, n_alpha, n_z, n_r), -1, 0)   # (r, M, alpha, z)
+        stars = np.moveaxis(out.reshape(n_mass, n_alpha, n_z, n_r), -1, 0)# (r, M, alpha, z)
+
+        history_mode = _bh_history_mode(parameters)
+        if history_mode:                                    # emission-time nodes, increasing in time
+            t_nodes = bh_cosmic_time(_bh_emission_z(parameters), parameters)
+            n_MBH = t_nodes.size
+        else:
+            M_BH_grid = self._bh_mass_grid(parameters)      # BH mass at the observed redshift [Msun]
+            n_MBH = M_BH_grid.size
+        M_seed = float(parameters.source.M_seed)
+        tau_BH = BH_efold_time(parameters)                  # [yr]
+        t_obs = bh_cosmic_time(np.asarray(z_grid, dtype=float), parameters)   # (n_z,) [yr]
+        ...                                                 # (unchanged: spectral kernel, weights, stars)
+        out_BH = np.zeros((n_z * n_r, n_MBH))
+        ...
+        if history_mode:
+            for s in range(0, valid_BH.size, step):
+                sel = valid_BH[s:s + step]
+                # heating per erg/s of soft L_X, with L(t) linear between the nodes
+                out_BH[sel, :] = weight_BH[sel, None] * _hat_weights(bh_cosmic_time(zr[sel], parameters), t_nodes)
+        else:
+            for s in range(0, valid_BH.size, step):
+                sel = valid_BH[s:s + step]
+                # fixed Eddington ratio: the BH with mass M_BH_grid at the observed z had
+                # M_BH_grid * exp(-dt / tau) when it emitted at z'(r); nothing before the seed
+                dt = t_obs[sel // n_r] - bh_cosmic_time(zr[sel], parameters)
+                M_then = M_BH_grid[None, :] * np.exp(-dt[:, None] / tau_BH)
+                L_X = np.where(M_then >= M_seed * (1 - 1e-9), BH_xray_luminosity(M_then, parameters), 0.0)
+                out_BH[sel, :] = weight_BH[sel, None] * L_X
+        bh = out_BH.reshape(n_z, n_r, n_MBH).transpose(1, 2, 0)    # (r, BH node, z)
+        return stars, bh
 
     @staticmethod
     def _heat_quadrature(parameters: Parameters, z_grid, rho_xray, nsub: int = 64) -> np.ndarray:
@@ -920,7 +1020,8 @@ class RadiationProfileFstSolver(RadiationProfileSolver):
         r_lyal = np.logspace(-5, 2, 1000, base=10)
         if not _is_legacy(parameters):
             # v2: per-f_st parameters carry f_st into the analytic emission rate
-            r_bubble, rho_xray, rho_heat, rho_alpha = self._continuous_profiles(parameters, r_lyal)
+            # BH profiles are dropped here until RadiationProfilesFStarGrid has BH fields
+            r_bubble, rho_xray, rho_heat, rho_alpha, _, _ = self._continuous_profiles(parameters, r_lyal)
             return r_bubble, rho_xray, rho_heat, rho_alpha
         original_parameters = self.parameters
         try:

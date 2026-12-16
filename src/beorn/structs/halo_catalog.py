@@ -42,6 +42,15 @@ class HaloCatalog:
     """Optional per-halo painting weights (v2 log-M interpolation: the share of a halo painted
     with one mass bin). ``None`` means weight 1 for every halo, i.e. the legacy behaviour."""
 
+    bh_masses: np.ndarray = None
+    """Mass of the central black hole of each halo [Msun] at this snapshot's redshift, shape=(N,).
+    0 means no black hole; ``None`` (default) means no black holes at all."""
+
+    bh_lx_history: np.ndarray = None
+    """History-based BH painting: soft X-ray luminosity [erg/s] emitted at each emission-time node
+    (parameters.source.BH_emission_redshifts) by all BHs that end up in each halo, shape=(N, n_t).
+    ``None`` (default) means no BH luminosity history."""
+
     def __post_init__(self):
         self.masses = np.asarray(self.masses)
         assert self.positions.shape[0] == self.masses.size, "Halo catalog arrays must have the same length."
@@ -61,6 +70,17 @@ class HaloCatalog:
             self.weights = np.asarray(self.weights, dtype=np.float64)
             assert self.weights.size == condition_min.size, "weights must match the halo arrays"
             self.weights = self.weights[condition_min & condition_max]
+        if self.bh_masses is not None:
+            # NOTE: the halo-mass cut above also drops the BHs of halos outside
+            # [halo_mass_min, halo_mass_max]; they are not painted either.
+            self.bh_masses = np.asarray(self.bh_masses, dtype=np.float64)
+            assert self.bh_masses.size == condition_min.size, "bh_masses must match the halo arrays"
+            self.bh_masses = self.bh_masses[condition_min & condition_max]
+        if self.bh_lx_history is not None:
+            self.bh_lx_history = np.asarray(self.bh_lx_history)
+            assert self.bh_lx_history.ndim == 2 and self.bh_lx_history.shape[0] == condition_min.size, \
+                "bh_lx_history must have shape (n_halos, n_emission_nodes)"
+            self.bh_lx_history = self.bh_lx_history[condition_min & condition_max]
 
 
     @property
@@ -156,6 +176,8 @@ class HaloCatalog:
             redshift = self.redshift,
             alphas = self.alphas[indices],
             weights = None if self.weights is None else self.weights[indices],
+            bh_masses = None if self.bh_masses is None else self.bh_masses[indices],
+            bh_lx_history = None if self.bh_lx_history is None else self.bh_lx_history[indices],
         )
 
 

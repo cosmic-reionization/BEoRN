@@ -81,6 +81,17 @@ class MergerTreeLoader(BaseLoader):
         # repeated load does not redo the walks.  See _inherit_alphas_from_descendants.
         self._inherited_alpha_cache = {}
 
+        # Optional per-tree-entry black-hole masses [Msun], aligned with the tree cache arrays
+        # and computed outside the loader (e.g. black_holes.evolve_black_holes_on_tree). When
+        # set, load_halo_catalog maps them onto the FoF groups as HaloCatalog.bh_masses.
+        self.bh_tree_masses = None
+        # History-based BH painting (parameters.source.BH_emission_redshifts set): soft X-ray
+        # luminosity [erg/s] of every tree entry, computed outside the loader (e.g.
+        # BH_xray_luminosity(bh_tree_masses, parameters)). load_halo_catalog sums it over all
+        # progenitors of each group at every emission node -> HaloCatalog.bh_lx_history.
+        self.bh_tree_luminosity = None
+        self._bh_history_cache = None          # (descendant, snapshot order) of the tree
+
     # ── Abstract interface ─────────────────────────────────────────────────
 
     @abstractmethod
@@ -313,6 +324,18 @@ class MergerTreeLoader(BaseLoader):
                 f"{alpha_range[0]:.2f} and {above.sum()} above {alpha_range[-2]:.2f}"
             )
 
+        # 6. Black holes: map the externally computed per-tree-entry masses onto the groups.
+        bh_masses = None
+        if getattr(self, "bh_tree_masses", None) is not None:
+            bh_masses = self.tree_values_on_groups(
+                redshift_index, self.bh_tree_masses, subhalo_to_group_map, masses.size)
+
+        # 7. History-based BHs: luminosity history of all progenitors of each group.
+        bh_lx_history = None
+        if getattr(self, "bh_tree_luminosity", None) is not None:
+            bh_lx_history = self.bh_luminosity_history_on_groups(
+                redshift_index, subhalo_to_group_map, masses.size)
+
         catalog = HaloCatalog(
             positions=positions,
             masses=masses,
@@ -320,6 +343,8 @@ class MergerTreeLoader(BaseLoader):
             parameters=self.parameters,
             redshift_index=redshift_index,
             redshift=float(self.redshifts[redshift_index]),
+            bh_masses=bh_masses,
+            bh_lx_history=bh_lx_history,
         )
         logger.debug(
             f"Catalog z={catalog.redshift:.3f}: "
@@ -462,7 +487,7 @@ class MergerTreeLoader(BaseLoader):
 
         pointer = np.asarray(root_rows)
         for step in range(lookback):
-            alive = pointer >= 0
+            alive = (pointer >= 0) & (pointer < tree_mass.size)
             if not alive.any():
                 break
             # Clip the -1 terminators before indexing: a raw -1 would wrap around to
@@ -705,3 +730,74 @@ class MergerTreeLoader(BaseLoader):
             f"parameters.source.alpha_fallback must be a float, 'mean', or 'median'; "
             f"got {fb!r}."
         )
+
+    def bh_emission_snapshots(self) -> np.ndarray:
+        """Snapshot numbers of ``parameters.source.BH_emission_redshifts`` (exact matches required)."""
+        z_nodes = np.asarray(self.parameters.source.BH_emission_redshifts, dtype=float)
+        z_all = np.asarray(self.all_snapshot_redshifts, dtype=float)
+        snaps = np.array([int(np.argmin(np.abs(z_all - z))) for z in z_nodes])
+        off = np.abs(z_all[snaps] - z_nodes)
+        if np.any(off > 1e-3):
+            raise ValueError("source.BH_emission_redshifts must be tree snapshot redshifts; "
+                             f"{int(np.sum(off > 1e-3))} are not (max offset {off.max():.3g}).")
+        order = np.argsort(z_nodes)[::-1]                   # high z first, as in the profiles
+        return snaps[order]
+
+    def bh_luminosity_history_on_groups(self, redshift_index: int, subhalo_to_group_map: np.ndarray,
+                                        n_groups: int) -> np.ndarray:
+        """(n_groups, n_emission_nodes) soft L_X [erg/s] of all BHs that end up in each group."""
+        from ..precomputation.black_holes import (
+            bh_lx_history_on_groups, tree_descendants, tree_snapshot_order)
+        if getattr(self.parameters.source, "BH_emission_redshifts", None) is None:
+            raise ValueError("bh_tree_luminosity is set but parameters.source.BH_emission_redshifts is None.")
+        cache = self.load_tree_cache()
+        lum = np.asarray(self.bh_tree_luminosity)
+        if lum.shape != cache[1].shape:
+            raise ValueError(f"bh_tree_luminosity has shape {lum.shape}, the tree cache {cache[1].shape}.")
+        if self._bh_history_cache is None:
+            next_prog = cache[5] if len(cache) >= 6 else self.load_tree_next_progenitor()
+            self._bh_history_cache = (tree_descendants(cache[3], next_prog), tree_snapshot_order(cache[1]))
+        descendant, order = self._bh_history_cache
+        snap_now = int(self.snapshot_numbers[redshift_index])
+        emission_snaps = self.bh_emission_snapshots()
+        if snap_now not in set(emission_snaps.tolist()):
+            logger.warning(f"Painted snapshot {snap_now} is not an emission node; its current emission "
+                           "is only included through the neighbouring nodes. Add its redshift to "
+                           "source.BH_emission_redshifts.")
+        L = bh_lx_history_on_groups(cache, lum, descendant, snap_now, emission_snaps,
+                                    subhalo_to_group_map, n_groups, snapshot_order=order)
+        logger.info(f"z-index {redshift_index}: BH luminosity history for "
+                    f"{int(np.count_nonzero(L.sum(axis=1)))} of {n_groups} groups.")
+        return L
+
+    def tree_values_on_groups(self, redshift_index: int, values: np.ndarray,
+                              subhalo_to_group_map: np.ndarray, n_groups: int,
+                              fill: float = 0.0) -> np.ndarray:
+        """Map one value per tree-cache entry onto the FoF groups of a snapshot.
+
+        Uses the tree entries at this snapshot with positive mass (FoF centrals only when the
+        cache has a central mask, as for the alphas) and the same subhalo -> group projection.
+        Groups without a tree entry get ``fill``.
+        """
+        cache = self.load_tree_cache()
+        tree_halo_ids, tree_snap_num, tree_mass = cache[0], cache[1], cache[2]
+        tree_is_central = cache[4] if len(cache) >= 5 else None
+        values = np.asarray(values)
+        if values.shape != tree_halo_ids.shape:
+            raise ValueError(f"values has shape {values.shape}, the tree cache {tree_halo_ids.shape}.")
+
+        snap_now = int(self.snapshot_numbers[redshift_index])
+        rows = (tree_snap_num == snap_now) & (tree_mass > 0)
+        if tree_is_central is not None:
+            rows &= tree_is_central
+        rows = np.flatnonzero(rows)
+
+        out = np.full(n_groups, fill, dtype=np.float64)
+        sub = tree_halo_ids[rows]
+        in_range = (sub >= 0) & (sub < subhalo_to_group_map.size)
+        groups = subhalo_to_group_map[sub[in_range]]
+        valid = (groups >= 0) & (groups < n_groups)
+        out[groups[valid]] = values[rows[in_range][valid]]
+        logger.info(f"z-index {redshift_index}: BH/tree values for {int(valid.sum())} of {n_groups} groups "
+                    f"({n_groups - int(valid.sum())} set to {fill}).")
+        return out

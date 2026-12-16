@@ -884,6 +884,11 @@ class PaintingCoordinator:
             "Widen halo_mass_bin_min/max in the parameters and recompute profiles "
             "(force_recompute=True)."
         )
+        if accum_temp is not None:
+            fa_bh = self._paint_black_holes(halo_catalog, profiles, profile_z_index, float(zgrid),
+                                            fft_backend, fft_workers)
+            if fa_bh is not None:
+                accum_temp = accum_temp + fa_bh
 
         # 3 inverse FFTs total — regardless of how many mass bins were processed.
         Grid_xHII = ifft_field(accum_xHII, (nGrid, nGrid, nGrid), backend=fft_backend, workers=fft_workers) if accum_xHII is not None else zero_grid.copy()
@@ -1435,6 +1440,155 @@ class PaintingCoordinator:
                 bin_catalog = halo_catalog.at_indices(members[m])
                 bin_catalog.weights = weights[m]
                 yield alpha_index, int(mass_index), bin_catalog, float(weights[m].sum()), members[m]
+
+    @staticmethod
+    def _bh_node_weights(bh_masses: np.ndarray, nodes: np.ndarray):
+        """Split every BH between its two neighbouring BH-mass nodes, linearly in M_BH.
+
+        Returns ``(lo, w_lo, w_hi)``: node ``lo`` gets weight ``w_lo`` and node ``lo + 1`` gets
+        ``w_hi`` (``w_lo + w_hi = 1``). Linear in M (not log M) is exact when the heating profile
+        scales linearly with the BH mass.
+        """
+        if nodes.size == 1:
+            zeros = np.zeros(bh_masses.size, dtype=int)
+            return zeros, np.ones(bh_masses.size), np.zeros(bh_masses.size)
+        lo = np.clip(np.searchsorted(nodes, bh_masses, side="right") - 1, 0, nodes.size - 2)
+        w_hi = (bh_masses - nodes[lo]) / (nodes[lo + 1] - nodes[lo])
+        w_hi = np.clip(w_hi, 0.0, 1.0)      # only rounding at the grid ends; real outliers are rejected before
+        return lo, 1.0 - w_hi, w_hi
+
+    def _paint_black_holes(self, halo_catalog: HaloCatalog, profiles, profile_z_index: int, z: float,
+                           fft_backend: str, fft_workers: int):
+        """Fourier-space temperature contribution of the central black holes, or ``None``.
+
+        Every halo with ``bh_masses > 0`` is split between the two neighbouring nodes of
+        ``profiles.M_BH_grid`` (:meth:`_bh_node_weights`), and each node is painted once with its
+        heating profile ``rho_heat_BH[:, node, z]``, exactly like a stellar mass bin. Returns
+        ``None`` when there is nothing to paint (no BH masses on the catalog, no BH profiles, or
+        no halo with a BH), so runs without black holes are unchanged.
+        """
+        if getattr(halo_catalog, "bh_lx_history", None) is not None:
+            return self._paint_black_hole_histories(halo_catalog, profiles, profile_z_index, z,
+                                                    fft_backend, fft_workers)
+        bh_masses = getattr(halo_catalog, "bh_masses", None)
+        if bh_masses is None or getattr(profiles, "rho_heat_BH", None) is None:
+            if bh_masses is not None and np.any(bh_masses > 0):
+                self.logger.warning(
+                    "The halo catalog has black holes but the radiation profiles have no BH "
+                    "heating profiles (rho_heat_BH is None): BH heating is NOT painted. "
+                    "Recompute the profiles with force_recompute=True.")
+            return None
+
+        nodes = np.asarray(profiles.M_BH_grid, dtype=float)
+        members = np.flatnonzero(bh_masses > 0)
+        if members.size == 0:
+            return None
+        m = bh_masses[members]
+        tol = 1e-6
+        outside = (m < nodes[0] * (1 - tol)) | (m > nodes[-1] * (1 + tol))
+        if np.any(outside):
+            raise ValueError(
+                f"{int(outside.sum())} black hole(s) at z={z:.2f} lie outside the BH profile grid "
+                f"[{nodes[0]:.3e}, {nodes[-1]:.3e}] Msun/h (BH masses span [{m.min():.3e}, {m.max():.3e}]). "
+                "Adjust source.M_seed / source.M_BH_max and recompute the profiles (force_recompute=True).")
+
+        lo, w_lo, w_hi = self._bh_node_weights(m, nodes)
+        node_of = np.concatenate([lo, lo + 1])
+        weight_of = np.concatenate([w_lo, w_hi])
+        member_of = np.concatenate([members, members])
+        keep = weight_of > 0
+        node_of, weight_of, member_of = node_of[keep], weight_of[keep], member_of[keep]
+
+        nGrid = self.parameters.simulation.Ncell
+        LBox = self.parameters.simulation.Lbox
+        radial_grid = np.asarray(profiles.r_grid_cell[:]) / (1 + z)        # pMpc/h, as for the halos
+        fa_total = None
+        for node in np.unique(node_of):
+            sel = node_of == node
+            Temp_profile = profiles.profile_of_BH_bin(profile_z_index, int(node))
+            assert np.all(np.isfinite(Temp_profile)), f"rho_heat_BH[:, {node}, {profile_z_index}] is malformed"
+            kernel = stacked_T_kernel(
+                radial_grid * (1 + z), Temp_profile, LBox, nGrid,
+                nGrid_min=self.parameters.simulation.minimum_grid_size_heat,
+            )
+            if not np.any(kernel > 0) or (kmean := _checked_kernel_mean(kernel)) <= 0:
+                continue
+            node_catalog = halo_catalog.at_indices(member_of[sel])
+            node_catalog.weights = weight_of[sel]
+            fa_halo = precompute_fft(node_catalog.to_mesh(), backend=fft_backend, workers=fft_workers)
+            renorm = (
+                _trapz(Temp_profile * 4 * np.pi * radial_grid ** 2, radial_grid)
+                / (LBox / (1 + z)) ** 3 / kmean
+            )
+            fa = fourier_multiply_kernel(fa_halo, kernel, backend=fft_backend, workers=fft_workers) * renorm
+            fa_total = fa if fa_total is None else fa_total + fa
+
+        self.logger.info(f"Painted {members.size} black hole(s) on {np.unique(node_of).size} BH-mass node(s) at z={z:.2f}.")
+        return fa_total
+
+    def _paint_black_hole_histories(self, halo_catalog: HaloCatalog, profiles, profile_z_index: int, z: float,
+                                    fft_backend: str, fft_workers: int):
+        """History-based BH heating: sum over emission nodes j of L_j(halo) x K_j(r, z).
+
+        ``halo_catalog.bh_lx_history[h, j]`` is the soft L_X [erg/s] emitted around emission node
+        j by all BHs that end up in halo h; ``profiles.rho_heat_BH[:, j, z]`` is the heating per
+        erg/s emitted around node j (``profiles.BH_emission_z``). Each node is painted once, with
+        the halos weighted by their luminosity at that node.
+        """
+        L = np.asarray(halo_catalog.bh_lx_history, dtype=np.float64)
+        nodes_z = getattr(profiles, "BH_emission_z", None)
+        if getattr(profiles, "rho_heat_BH", None) is None or nodes_z is None:
+            if np.any(L > 0):
+                raise ValueError(
+                    "The halo catalog carries BH luminosity histories but the radiation profiles "
+                    "are not history-based (BH_emission_z is None). Set "
+                    "parameters.source.BH_emission_redshifts and recompute the profiles.")
+            return None
+        nodes_z = np.asarray(nodes_z[...], dtype=float)
+        if L.shape[1] != nodes_z.size:
+            raise ValueError(f"bh_lx_history has {L.shape[1]} emission nodes, the profiles {nodes_z.size}.")
+        if not np.allclose(np.sort(nodes_z)[::-1],
+                           np.sort(np.asarray(self.parameters.source.BH_emission_redshifts, float))[::-1],
+                           rtol=0, atol=1e-6):
+            raise ValueError("source.BH_emission_redshifts differ from the redshifts the BH profiles "
+                             "were computed for; recompute the profiles.")
+        if z < nodes_z.min() - 1e-6:
+            self.logger.warning(f"Painting at z={z:.3f}, below the last BH emission node z={nodes_z.min():.3f}: "
+                                "BH emission after that node is missing.")
+
+        nGrid = self.parameters.simulation.Ncell
+        LBox = self.parameters.simulation.Lbox
+        radial_grid = np.asarray(profiles.r_grid_cell[:]) / (1 + z)        # pMpc/h, as for the halos
+        fa_total = None
+        used = 0
+        for j in np.flatnonzero(L.sum(axis=0) > 0):
+            Temp_profile = np.asarray(profiles.rho_heat_BH[:, j, profile_z_index], dtype=float)
+            assert np.all(np.isfinite(Temp_profile)), f"rho_heat_BH[:, {j}, {profile_z_index}] is malformed"
+            kernel = stacked_T_kernel(
+                radial_grid * (1 + z), Temp_profile, LBox, nGrid,
+                nGrid_min=self.parameters.simulation.minimum_grid_size_heat,
+            )
+            if not np.any(kernel > 0) or (kmean := _checked_kernel_mean(kernel)) <= 0:
+                continue                         # e.g. a node after the observed redshift
+            members = np.flatnonzero(L[:, j] > 0)
+            # to_mesh stores weights as float32 (max ~3e38), so paint L / L_ref and scale back:
+            # soft L_X of a single AGN is easily 1e40-1e44 erg/s.
+            L_ref = float(L[members, j].max())
+            node_catalog = halo_catalog.at_indices(members)
+            node_catalog.weights = L[members, j] / L_ref
+            fa_halo = precompute_fft(node_catalog.to_mesh(), backend=fft_backend, workers=fft_workers)
+            renorm = (
+                _trapz(Temp_profile * 4 * np.pi * radial_grid ** 2, radial_grid)
+                / (LBox / (1 + z)) ** 3 / kmean
+            ) * L_ref
+            fa = fourier_multiply_kernel(fa_halo, kernel, backend=fft_backend, workers=fft_workers) * renorm
+            fa_total = fa if fa_total is None else fa_total + fa
+            used += 1
+
+        n_bh_halos = int(np.count_nonzero(L.sum(axis=1)))
+        self.logger.info(f"Painted the BH luminosity histories of {n_bh_halos} halo(s) "
+                         f"on {used} emission node(s) at z={z:.2f}.")
+        return fa_total
 
     def paint_single_mass_bin(
         self,

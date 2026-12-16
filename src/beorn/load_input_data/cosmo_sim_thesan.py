@@ -440,13 +440,15 @@ class ThesanLoader(MergerTreeLoader):
             format_version = int(f.attrs.get("format_version", 0))
 
         if has_central:
+            
             arrays = (tree_halo_ids, tree_snap_num, tree_mass,
-                      tree_main_progenitor, tree_is_central)
+                    tree_main_progenitor, tree_is_central)
             self.logger.debug(
                 f"Loaded tree cache: {self.cached_tree} ({tree_halo_ids.size:,} entries, "
                 f"{int(tree_is_central.sum()):,} central)"
             )
         else:
+            
             arrays = (tree_halo_ids, tree_snap_num, tree_mass, tree_main_progenitor)
             message = (
                 f"Tree cache {self.cached_tree} has no 'tree_is_central' dataset. Alpha will "
@@ -463,6 +465,15 @@ class ThesanLoader(MergerTreeLoader):
 
         self._tree_cache_arrays = arrays
         return self._tree_cache_arrays
+
+    def load_tree_next_progenitor(self) -> np.ndarray:
+        """NextProgenitor pointers (absolute cache indices, -1 = none) from a format-v3 cache."""
+        if getattr(self, "_tree_next_progenitor", None) is None:
+            with h5py.File(self.cached_tree, "r") as f:
+                if "tree_next_progenitor" not in f:
+                    raise ValueError(f"{self.cached_tree} has no tree_next_progenitor; rebuild it as format v3.")
+                self._tree_next_progenitor = f["tree_next_progenitor"][:]
+        return self._tree_next_progenitor
 
     def get_halo_information_from_catalog(
         self, redshift_index: int

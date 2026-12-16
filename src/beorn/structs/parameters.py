@@ -196,6 +196,21 @@ class SourceParameters:
 
     stellar_seeding_threshold: float = 1e6
 
+    BH_spectral_index: float = 1.5
+
+    e_r: float = 0.1
+
+    M_BH_max: float = 1e10
+
+    n_BH_bins: int = 50
+
+    BH_emission_redshifts: "np.ndarray | None" = None
+    """Redshifts of the emission-time nodes for history-based BH painting (normally the tree
+    snapshot redshifts in the profile range). ``None`` (default): the BH profiles are computed on
+    BH-mass nodes with Eddington back-extrapolation. Set: the BH profiles are heating per erg/s of
+    soft L_X emitted around each node, and the painter multiplies them with each halo's
+    luminosity history from the merger tree (loader.bh_tree_luminosity)."""
+
 @dataclass(slots = True)
 class SolverParameters:
     """
