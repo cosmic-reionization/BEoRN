@@ -260,7 +260,7 @@ def _bh_seed_mass(z, M_halo, parameters, stellar_seeding=True):
     if stellar_seeding:
         Ob, Om = parameters.cosmology.Ob, parameters.cosmology.Om
         M_star = Ob / Om * f_star_Halo(parameters, M_halo) * M_halo_msun     # f_star_Halo takes Msun/h
-        return np.where(M_star > 1e6, parameters.source.M_seed, 0.0)
+        return np.where(M_star > parameters.source.stellar_seeding_threshold, parameters.source.M_seed, 0.0)
     return np.where((M_halo_msun > 1e5) & (z > 13) & (z < 25), float(parameters.source.M_seed), 0.0)
 
 
