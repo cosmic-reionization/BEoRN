@@ -21,7 +21,7 @@ from ..structs.radiation_profiles import RadiationProfiles, RadiationProfilesFSt
 from .. import constants
 # TODO: replace these unit conversions by astropy units
 from ..constants import m_p_in_Msun, km_per_Mpc, h_eV_sec, cm_per_Mpc, E_HI, E_HeI, kb_eV_per_K, rhoc0
-from ..astro import f_Xh, f_star_Halo, eps_xray
+from ..astro import f_Xh, f_star_Halo, eps_xray, clumping_factor
 from .helpers import Ngdot_ion, rho_alpha_profile, cum_optical_depth
 from .massaccretion import mass_accretion
 from copy import deepcopy
@@ -271,8 +271,9 @@ class RadiationProfileSolver:
         baryon_density = (Ob * constants.rhoc0) / (constants.m_p_in_Msun * h0)
         # scale factors corresponding to the redshifts
         scale_factors = 1 / (self.z_bins + 1)
-        # clumping factor
-        clumping_factor = self.parameters.solver.clumping
+        # clumping factor C(z), constant by default (solver.clumping_model); evaluated once here so that
+        # an unknown model fails before the integration
+        clumping_factor(self.parameters, self.z_bins)
 
         # physical_baryon_density = baryon_density / a**3 is an exact analytic
         # formula; computing it via interp1d of pre-tabulated values introduces
@@ -287,7 +288,8 @@ class RadiationProfileSolver:
             baryon_number = baryon_density / a ** 3   # physical baryon number density
             # logger.debug(f"{photon_number.shape=}, {volume.shape=}")
             volume = volume.reshape(photon_number.shape)
-            return km_per_Mpc / (hubble(z, self.parameters) * a) * (photon_number / baryon_density - alpha_HII(1e4) * clumping_factor / cm_per_Mpc ** 3 * h0 ** 3 * baryon_number * volume).flatten()  # eq 65 from barkana and loeb
+            clumping = clumping_factor(self.parameters, z)
+            return km_per_Mpc / (hubble(z, self.parameters) * a) * (photon_number / baryon_density - alpha_HII(1e4) * clumping / cm_per_Mpc ** 3 * h0 ** 3 * baryon_number * volume).flatten()  # eq 65 from barkana and loeb
 
         # the time dependence will be given by the redshifts (added later)
         volume_shape = (self.parameters.solver.halo_mass_nbin - 1, len(self.parameters.solver.halo_mass_accretion_alpha) - 1)

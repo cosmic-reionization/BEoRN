@@ -39,10 +39,14 @@ class GridDerivedPropertiesMixin:
             z = self.z
 
         factor = dTb_factor(self.parameters)
+        # neutral fraction, with the residual neutral fraction of the ionized gas (simulation.x_HI_residual)
+        x_HI = 1 - x_HII[:]
+        if self.parameters.simulation.x_HI_residual:
+            x_HI = x_HI + x_HII[:] * self.parameters.simulation.x_HI_residual * (1 + delta_b[:])
         return factor \
             * np.sqrt(1 + z) \
             * (1 - T_cmb(z) / temp[:]) \
-            * (1 - x_HII[:]) \
+            * x_HI \
             * x_tot[:] / (1 + x_tot[:]) \
             * (1 + delta_b[:])
 

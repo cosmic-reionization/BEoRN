@@ -122,3 +122,44 @@ def eps_xray(nu_, parameters: Parameters):
     # param.source.cX * eV_per_erg * norm_xray * nu_ ** (-sed_xray) * Hz_per_eV   # [eV/eV/s/SFR]
 
     return parameters.source.xray_normalisation / parameters.cosmology.h0 * eV_per_erg * norm_xray * nu_ ** (-sed_xray) /(nu_*h_eV_sec)   # [photons/Hz/s/SFR]
+
+
+# Published fits of the clumping factor C(z) of the ionized IGM, used in the recombination term
+# of the bubble-growth ODE (see RadiationProfileSolver.R_bubble).
+CLUMPING_MODELS = {
+    # Mellema et al. 2006, MNRAS 372, 679, eq. 5: sub-grid clumping of the unshielded IGM
+    'mellema2006': lambda z: 27.466 * np.exp(-0.114 * z + 0.001328 * z ** 2),
+    # Pawlik, Schaye & van Scherpenzeel 2009, MNRAS 394, 1812, eq. A1 and Table A2:
+    # C_100 of photoheated gas, reheating at z_r = 19.5, valid for 6 <= z <= 20
+    'pawlik2009': lambda z: 1.0 + np.exp(3.76) * z ** -1.71,
+    # Shull et al. 2012, ApJ 747, 100: valid for 5 <= z <= 9
+    'shull2012': lambda z: 2.9 * ((1 + z) / 6) ** -1.1,
+    # Mao et al. 2020, MNRAS 491, 1600, eq. A1: pseudo-clumping without photoheating (an upper bound)
+    'mao2020': lambda z: 158.0 * np.exp(-0.334 * z + 0.00576 * z ** 2),
+}
+
+
+def clumping_factor(parameters: Parameters, z):
+    """Clumping factor C(z) of the ionized IGM.
+
+    ``parameters.solver.clumping_model`` selects the model: ``'constant'`` uses
+    ``parameters.solver.clumping``, a name from :data:`CLUMPING_MODELS` (case-insensitive) uses
+    that fit, and a callable is evaluated as ``clumping_model(z)``.
+
+    Args:
+        parameters (Parameters): Model parameters container.
+        z (float or array): Redshift.
+
+    Returns:
+        float or array: Clumping factor at ``z``.
+    """
+    model = parameters.solver.clumping_model
+    if callable(model):
+        return model(z)
+    name = str(model).lower()
+    if name == 'constant':
+        return parameters.solver.clumping
+    if name not in CLUMPING_MODELS:
+        raise ValueError(f"Unknown clumping_model {model!r}: use 'constant', one of "
+                         f"{sorted(CLUMPING_MODELS)} or a callable C(z).")
+    return CLUMPING_MODELS[name](z)

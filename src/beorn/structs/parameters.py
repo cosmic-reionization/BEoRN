@@ -6,7 +6,7 @@ Slots are used to prevent the creation of new attributes. This is useful to avoi
 from pathlib import Path
 import hashlib
 from dataclasses import dataclass, field, is_dataclass, fields
-from typing import Literal
+from typing import Callable, Literal, Union
 import numpy as np
 import inspect
 import yaml
@@ -185,8 +185,17 @@ class SolverParameters:
     HI_frac: float = 1 - 0.08
     """HI number fraction. Only used when running H_He_Final."""
 
-    clumping: int = 1
-    """Rescale the background density. Set to 1 to get the normal 2h profile term."""
+    clumping: float = 1
+    """Constant clumping factor C of the ionized IGM in the recombination term of the bubble growth,
+    used when ``clumping_model = 'constant'``. Set to 1 to get the normal 2h profile term."""
+
+    clumping_model: Union[str, Callable] = 'constant'
+    """Clumping factor of the ionized IGM in the bubble-growth ODE. ``'constant'`` (default) uses ``clumping``.
+    A redshift-dependent C(z) is either a published fit, named case-insensitively:
+    ``'mellema2006'`` (Mellema et al. 2006, eq. 5), ``'pawlik2009'`` (Pawlik et al. 2009, eq. A1, C_100 of
+    photoheated gas), ``'shull2012'`` (Shull et al. 2012) or ``'mao2020'`` (Mao et al. 2020, eq. A1,
+    pseudo-clumping without photoheating), see :data:`beorn.astro.CLUMPING_MODELS`, or any callable ``C(z)``.
+    A callable enters the profile cache hash through its source code."""
 
     z_decoupling: int = 135
     """Redshift at which the gas decouples from CMB and starts cooling adiabatically."""
@@ -279,6 +288,12 @@ class SimulationParameters:
 
     compute_x_coll_fluctuations: bool = True
     """Whether or not to include the fluctuations in the collisional coupling coefficient x_coll when computing the x_tot fraction."""
+
+    x_HI_residual: float = 0.0
+    """Residual neutral fraction of the ionized gas at mean density, used in the brightness temperature.
+    The neutral fraction of a cell is ``x_HI = (1 - x_HII) + x_HII * x_HI_residual * (1 + delta_b)``, as for
+    photoionization equilibrium in a uniform ionizing background (``x_HI ~ 1e-4`` at z ~ 6). The default 0 keeps
+    ``x_HI = 1 - x_HII``, so that a fully ionized box has ``dTb = 0``."""
 
     degrade_resolution: int = 1
     """Downsample density grids read from N-body files by this integer factor before painting.
@@ -387,12 +402,22 @@ class Parameters:
         """
         Generates a unique hash for the current set of parameters. This can be used as a unique key when caching the computations.
         """
-        dict_params = to_dict(self)
+        dict_params = _drop_default_new_fields(to_dict(self))
         # using the string representation of the dictionary is not optimal because it is not guaranteed to be the same for the same dictionary (if the order of the keys is different for instance)
         # but the key is that the hashes are guaranteed to be different for unique parameter sets
         dict_string = f"{dict_params}"
 
         return hashlib.md5(dict_string.encode()).hexdigest()
+
+    def _clumping_model_hash_entry(self) -> dict:
+        """Hash entry of solver.clumping_model for the profile hashes. It is left out for the default
+        'constant' model, so that profiles cached before the option existed keep their hash."""
+        model = self.solver.clumping_model
+        if callable(model):
+            return {'clumping_model': inspect.getsource(model)}
+        if str(model).lower() == 'constant':
+            return {}
+        return {'clumping_model': str(model).lower()}
 
     def profiles_hash(self) -> str:
         """Short MD5 hash of parameters that affect the 1D radiation profiles.
@@ -418,6 +443,7 @@ class Parameters:
             'z_decoupling': self.solver.z_decoupling,
             'z_source_start': self.solver.z_source_start,
             't_source_age': self.source.t_source_age,
+            **self._clumping_model_hash_entry(),
         }
         return hashlib.md5(str(d).encode()).hexdigest()[:8]
 
@@ -459,6 +485,7 @@ class Parameters:
             'z_decoupling': self.solver.z_decoupling,
             'z_source_start': self.solver.z_source_start,
             't_source_age': self.source.t_source_age,
+            **self._clumping_model_hash_entry(),
         }
         return hashlib.md5(str(d).encode()).hexdigest()[:8]
 
@@ -539,11 +566,11 @@ class Parameters:
         but does not affect the underlying physics model — it is already encoded
         in the input_tag.
         """
-        d = {
+        d = _drop_default_new_fields({
             'source': to_dict(self.source),
             'solver': to_dict(self.solver),
             'simulation': to_dict(self.simulation),
-        }
+        })
         return hashlib.md5(str(d).encode()).hexdigest()[:8]
 
 
@@ -608,6 +635,18 @@ class Parameters:
 
         return cls.from_dict(params_dict)
 
+
+
+def _drop_default_new_fields(d: dict) -> dict:
+    """Remove parameters added after caches were first written from a parameter dict, when they have
+    their default value, so that the hashes of existing runs do not change. Their default values
+    reproduce the earlier behaviour (constant clumping, x_HI = 1 - x_HII)."""
+    solver, simulation = d.get('solver', {}), d.get('simulation', {})
+    if isinstance(solver.get('clumping_model'), str) and solver['clumping_model'].lower() == 'constant':
+        d['solver'] = {k: v for k, v in solver.items() if k != 'clumping_model'}
+    if simulation.get('x_HI_residual', None) == 0:
+        d['simulation'] = {k: v for k, v in simulation.items() if k != 'x_HI_residual'}
+    return d
 
 
 def to_dict(obj: dataclass) -> dict:
