@@ -195,14 +195,14 @@ class SolverParameters:
     ``'mellema2006'`` (Mellema et al. 2006, eq. 5), ``'pawlik2009'`` (Pawlik et al. 2009, eq. A1, C_100 of
     photoheated gas), ``'shull2012'`` (Shull et al. 2012) or ``'mao2020'`` (Mao et al. 2020, eq. A1,
     pseudo-clumping without photoheating), see :data:`beorn.astro.CLUMPING_MODELS`, or any callable ``C(z)``.
-    A callable enters the profile cache hash through its source code."""
+    A callable enters the cache hashes through its values on a redshift grid (see ``callable_fingerprint``)."""
 
     mfp_model: Union[str, Callable] = 'none'
     """Photon sinks that limit how far ionizing photons travel from a source (unresolved absorbers such as
     Lyman-limit systems). ``'none'`` (default): no limit. ``'constant'``: a constant length ``R_max``.
     A callable ``L(z)`` returns the length in comoving Mpc/h, e.g. a mean free path lambda_mfp(z).
-    How the length limits the bubble growth is set by ``mfp_cut``. A callable enters the profile cache hash
-    through its source code."""
+    How the length limits the bubble growth is set by ``mfp_cut``. A callable enters the cache hashes
+    through its values on a redshift grid (see ``callable_fingerprint``)."""
 
     R_max: float = None
     """Maximum comoving bubble radius in **cMpc/h** (BEoRN's internal units, not cMpc), used when
@@ -431,7 +431,7 @@ class Parameters:
         'constant' model, so that profiles cached before the option existed keep their hash."""
         model = self.solver.clumping_model
         if callable(model):
-            return {'clumping_model': inspect.getsource(model)}
+            return {'clumping_model': callable_fingerprint(model)}
         if str(model).lower() == 'constant':
             return {}
         return {'clumping_model': str(model).lower()}
@@ -442,7 +442,7 @@ class Parameters:
         model = self.solver.mfp_model
         if not callable(model) and str(model).lower() == 'none':
             return {}
-        return {'mfp_model': inspect.getsource(model) if callable(model) else str(model).lower(),
+        return {'mfp_model': callable_fingerprint(model) if callable(model) else str(model).lower(),
                 'R_max': self.solver.R_max, 'mfp_cut': self.solver.mfp_cut}
 
     def profiles_hash(self) -> str:
@@ -682,6 +682,51 @@ def _drop_default_new_fields(d: dict) -> dict:
     return d
 
 
+# Redshifts at which a callable parameter C(z) or L(z) is evaluated to fingerprint it for the hashes.
+# Wide enough to cover any solver.redshifts in use.
+CALLABLE_FINGERPRINT_Z = np.linspace(0.0, 60.0, 601)
+
+
+def callable_fingerprint(func: Callable) -> str:
+    """MD5 of the values of a callable parameter of redshift, ``func(z)``, on
+    :data:`CALLABLE_FINGERPRINT_Z`.
+
+    The hashes need a key that changes whenever the function does. The source code is not one:
+    closures such as ``make_C(C0)`` share their source for every ``C0``, as do two lambdas on one
+    line, so they would collide and stale cached profiles would be reused. The values are, and two
+    callables that compute the same C(z) share their cached profiles.
+
+    The callable is first evaluated on the whole array. If it does not accept arrays, it is
+    evaluated point by point. Redshifts where it raises, or returns a non-finite value, enter the
+    fingerprint as NaN or inf.
+    """
+    z = CALLABLE_FINGERPRINT_Z
+    with np.errstate(all='ignore'):
+        try:
+            values = np.broadcast_to(np.asarray(func(z), dtype=np.float64), z.shape)
+        except Exception:
+            values = np.array([_evaluate_or_nan(func, zi) for zi in z], dtype=np.float64)
+    return hashlib.md5(np.ascontiguousarray(values).tobytes()).hexdigest()
+
+
+def _evaluate_or_nan(func: Callable, z: float) -> float:
+    try:
+        return float(np.asarray(func(z), dtype=np.float64))
+    except Exception:
+        return np.nan
+
+
+def callable_to_str(func: Callable) -> str:
+    """String form of a callable parameter for serialisation and hashing: its source code when it is
+    available (a type label otherwise, e.g. for ``np.vectorize`` or other callable objects) followed by
+    its :func:`callable_fingerprint`."""
+    try:
+        source = inspect.getsource(func).rstrip()
+    except (TypeError, OSError):
+        source = f'<{type(func).__module__}.{type(func).__qualname__}>'
+    return f'{source}  # values md5: {callable_fingerprint(func)}'
+
+
 def to_dict(obj: dataclass) -> dict:
     """
     Convert a dataclass object to an hdf5-compatible dictionary.
@@ -702,9 +747,9 @@ def to_dict(obj: dataclass) -> dict:
             # convert Path to string
             out[f.name] = value.as_posix()
         elif callable(value):
-            # convert callable to its source code
-            # this is a bit of a hack but it guarantees a unique hash
-            out[f.name] = inspect.getsource(value)
+            # source code (for provenance) plus a fingerprint of the values (for the hashes): the source
+            # alone is not unique, e.g. closures with different parameters share their source line
+            out[f.name] = callable_to_str(value)
         else:
             out[f.name] = value
 
