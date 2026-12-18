@@ -30,6 +30,7 @@ from .helpers import (
     stacked_T_kernel,
 )
 from .spread  import spreading_excess_fast
+from ..astro import mfp_length
 from ..cosmo import T_adiab_fluctu
 from ..couplings import S_alpha
 from ..io.handler import Handler
@@ -522,6 +523,16 @@ class PaintingCoordinator:
         return TemporalCube.read(file_path=cube._file_path, parameters=self.parameters)
 
 
+    def _spread_excess(self, Grid_xHII, zgrid):
+        """Spread the excess ionization of overlapping bubbles (spreading_excess_fast). With photon sinks
+        (solver.mfp_model) the excess travels at most their length L(z), passed in grid cells."""
+        model = getattr(getattr(self.parameters, 'solver', None), 'mfp_model', 'none')
+        if not callable(model) and str(model).lower() == 'none':
+            return spreading_excess_fast(self.parameters, Grid_xHII)
+        cell_size = self.parameters.simulation.Lbox / self.parameters.simulation.Ncell   # cMpc/h
+        return spreading_excess_fast(self.parameters, Grid_xHII,
+                                     sink_length=float(mfp_length(self.parameters, zgrid)) / cell_size)
+
     def paint_single(self, z_index: int, profiles: RadiationProfiles = None, profiles_path: Path = None) -> CoevalCube:
         """Paint a single redshift snapshot into a :class:`CoevalCube`.
 
@@ -733,7 +744,7 @@ class PaintingCoordinator:
 
         ## Excess spreading
         start_time = time.time()
-        Grid_xHII = spreading_excess_fast(self.parameters, Grid_xHII)
+        Grid_xHII = self._spread_excess(Grid_xHII, zgrid)
 
         self.logger.info(f'Redistributing excess photons from the overlapping regions took {timedelta(seconds=time.time() - start_time)}.')
 
@@ -974,7 +985,7 @@ class PaintingCoordinator:
         Grid_Temp = ifft_field(accum_temp,  (nGrid, nGrid, nGrid), backend=fft_backend, workers=fft_workers) if accum_temp  is not None else zero_grid.copy()
 
         start_time = time.time()
-        Grid_xHII = spreading_excess_fast(self.parameters, Grid_xHII)
+        Grid_xHII = self._spread_excess(Grid_xHII, zgrid)
         self.logger.info(f'Redistributing excess photons from the overlapping regions took {timedelta(seconds=time.time() - start_time)}.')
 
         start_time = time.time()

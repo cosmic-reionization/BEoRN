@@ -116,3 +116,87 @@ def test_hard_cut_with_decreasing_length_keeps_grown_bubbles():
     radius = _bubble_radius(mfp_model=length)
     assert np.all(radius <= np.maximum.accumulate(length(z)) * (1 + 1e-12))
     assert radius[-1, 0, -1] > length(z[-1])
+
+
+# ── Overlap spreading (painting/spread.py) ──────────────────────────────────────────────────────
+
+from scipy.ndimage import distance_transform_edt
+from beorn.painting.spread import spreading_excess_fast
+
+
+def _overlap_grid(excess_per_cell, n=32):
+    """Neutral n^3 grid with a 4^3 ionized block in the centre carrying excess_per_cell above 1 per cell.
+    Returns the grid and the distance (in cells) of every cell from the block."""
+    grid = np.zeros((n, n, n))
+    block = (slice(n // 2 - 2, n // 2 + 2),) * 3
+    grid[block] = 1.0 + excess_per_cell
+    outside = np.ones_like(grid)
+    outside[block] = 0
+    return grid, distance_transform_edt(outside)
+
+
+def test_spreading_without_sinks_conserves_photons():
+    grid, _ = _overlap_grid(3.0)
+    out = spreading_excess_fast(_params(), grid)
+    assert out.max() <= 1 + 1e-12
+    np.testing.assert_allclose(out.sum(), grid.sum())
+    # a length larger than the distance the excess travels changes nothing
+    np.testing.assert_array_equal(
+        spreading_excess_fast(_params(mfp_model='constant', R_max=1.0), grid, sink_length=20.0), out)
+
+
+def test_spreading_hard_cut_stays_within_length():
+    grid, dist = _overlap_grid(20.0)
+    free = spreading_excess_fast(_params(), grid)
+    assert np.any(free[dist > 2.0] > 0)           # without sinks, the excess travels beyond 2 cells
+    out = spreading_excess_fast(_params(mfp_model='constant', R_max=1.0), grid, sink_length=2.0)
+    assert out.max() <= 1 + 1e-12
+    assert np.all(out[dist > 2.0] == 0)            # ... and with them it does not
+    np.testing.assert_allclose(out[(dist > 0) & (dist <= 2.0)], 1.0)   # cells within L are ionized
+    assert out.sum() < grid.sum()                  # the rest of the excess is lost
+
+
+def test_spreading_hard_cut_conserves_when_excess_fits():
+    grid, dist = _overlap_grid(1.0)                # excess 64 cells, fits within 2 cells of the block
+    out = spreading_excess_fast(_params(mfp_model='constant', R_max=1.0), grid, sink_length=2.0)
+    np.testing.assert_allclose(out.sum(), grid.sum())
+    assert np.all(out[dist > 2.0] == 0)
+
+
+def test_spreading_exp_cut_attenuates():
+    grid, dist = _overlap_grid(5.0)
+    free = spreading_excess_fast(_params(), grid)
+    params = _params(mfp_model='constant', R_max=1.0, mfp_cut='exp')
+    short = spreading_excess_fast(params, grid, sink_length=1.0)
+    long_ = spreading_excess_fast(params, grid, sink_length=50.0)
+    assert short.max() <= 1 + 1e-12
+    assert short.sum() < long_.sum() < free.sum()
+    assert long_.sum() > 0.9 * free.sum()
+    # attenuation does not move the excess farther than without sinks
+    assert dist[short > 0].max() <= dist[free > 0].max()
+
+
+def test_spreading_with_sinks_does_not_fill_box():
+    # without sinks an excess larger than the box volume ionizes every cell; with sinks it cannot
+    grid, dist = _overlap_grid(1000.0)
+    assert grid.sum() > grid.size
+    np.testing.assert_array_equal(spreading_excess_fast(_params(), grid), 1.0)
+    out = spreading_excess_fast(_params(mfp_model='constant', R_max=1.0), grid, sink_length=3.0)
+    assert np.all(out[dist > 3.0] == 0)
+
+
+def test_coordinator_passes_length_in_cells(monkeypatch):
+    from types import SimpleNamespace
+    from beorn.painting.coordinator import PaintingCoordinator
+    calls = []
+    monkeypatch.setattr("beorn.painting.coordinator.spreading_excess_fast",
+                        lambda parameters, grid, **kwargs: calls.append(kwargs) or grid)
+    params = _params()
+    params.simulation.Lbox, params.simulation.Ncell = 100.0, 50     # 2 cMpc/h cells
+    coordinator = SimpleNamespace(parameters=params)
+    PaintingCoordinator._spread_excess(coordinator, None, 7.0)
+    params.solver.mfp_model, params.solver.R_max = 'constant', 10.0
+    PaintingCoordinator._spread_excess(coordinator, None, 7.0)
+    params.solver.mfp_model = lambda z: z
+    PaintingCoordinator._spread_excess(coordinator, None, 7.0)
+    assert calls == [{}, {'sink_length': 5.0}, {'sink_length': 3.5}]
