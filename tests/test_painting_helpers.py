@@ -90,12 +90,30 @@ def test_profile_to_3d_kernel_all_finite():
     assert np.all(np.isfinite(kern))
 
 
-def test_profile_to_3d_kernel_symmetric():
-    N = 16
+@pytest.mark.parametrize("N", [16, 15])
+def test_profile_to_3d_kernel_centred_on_middle_cell(N):
+    # r = 0 sits exactly on index N // 2 (the element ifftshift moves to 0), for even and odd N
     kern = profile_to_3Dkernel(lambda r: np.exp(-r), nGrid=N, LB=4.0)
-    # Symmetric about center: corner values should be equal
-    assert kern[0, 0, 0] == pytest.approx(kern[-1, -1, -1], rel=1e-10)
-    assert kern[0, 0, 0] == pytest.approx(kern[-1, 0, 0], rel=1e-10)
+    c = N // 2
+    assert kern[c, c, c] == pytest.approx(1.0)
+    assert np.unravel_index(np.argmax(kern), kern.shape) == (c, c, c)
+    for k in range(1, N - c):
+        assert kern[c + k, c, c] == pytest.approx(kern[c - k, c, c], rel=1e-12)
+    # grid spacing is LB / N (cell centres), not LB / (N - 1)
+    assert kern[c + 1, c, c] == pytest.approx(np.exp(-4.0 / N), rel=1e-12)
+    # after ifftshift the kernel is periodic-symmetric about index 0
+    shifted = np.fft.ifftshift(kern)
+    assert np.allclose(shifted, np.roll(shifted[::-1, ::-1, ::-1], 1, axis=(0, 1, 2)))
+
+
+def test_convolution_does_not_shift_a_point_source():
+    # a halo convolved with a centred kernel peaks on its own cell, with no half-cell offset
+    N = 16
+    halo = np.zeros((N, N, N)); halo[3, 7, 11] = 1.0
+    kern = profile_to_3Dkernel(lambda r: np.exp(-r), nGrid=N, LB=8.0)
+    out = fft_convolve_periodic(precompute_fft(halo), kern, halo.shape)
+    assert np.unravel_index(np.argmax(out), out.shape) == (3, 7, 11)
+    assert out[2, 7, 11] == pytest.approx(out[4, 7, 11], rel=1e-10)
 
 
 def test_profile_to_3d_kernel_nonfinite_raises():
@@ -163,3 +181,55 @@ def test_stacked_t_kernel_always_nonzero_profile():
     kern = stacked_T_kernel(rr, T_arr, LBox=100.0, nGrid=8, nGrid_min=8)
     assert kern.shape == (8, 8, 8)
     assert np.all(np.isfinite(kern))
+
+
+# --- source cell of extended (Lyman-alpha, temperature) kernels -------------------------------------
+
+def _extended_profile(r_max=10.0):
+    """A 1/r^2 profile defined from r = 1e-5, dropping to zero beyond r_max (like the Lyman-alpha one)."""
+    rr = np.logspace(-5, 2, 1000)
+    return rr, np.where(rr < r_max, 1 / rr ** 2, 0.0)
+
+
+def test_source_cell_radius_matches_cell_average_of_inverse_square():
+    from beorn.painting.helpers import SOURCE_CELL_RADIUS
+    a = (3 / (4 * np.pi)) ** (1 / 3)  # radius of a sphere with the volume of one cell, in cells
+    assert 1 / SOURCE_CELL_RADIUS ** 2 == pytest.approx(3 / a ** 2)
+
+
+def test_profile_to_3d_kernel_default_evaluates_source_cell_at_r0():
+    k = profile_to_3Dkernel(lambda r: (r < 0.1).astype(float), 16, 16.0)
+    assert k[8, 8, 8] == 1.0 and k.sum() == 1.0
+
+
+def test_profile_to_3d_kernel_r_centre_sets_only_the_source_cell():
+    from scipy.interpolate import interp1d
+    rr, prof = _extended_profile()
+    f = interp1d(rr, prof, bounds_error=False, fill_value=0)
+    k0 = profile_to_3Dkernel(f, 16, 16.0)
+    k1 = profile_to_3Dkernel(f, 16, 16.0, r_centre=0.5)
+    assert k0[8, 8, 8] == 0.0  # the hole that r_centre removes
+    assert k1[8, 8, 8] == pytest.approx(1 / 0.5 ** 2, rel=1e-3)  # linear interp on the log grid
+    k1[8, 8, 8] = k0[8, 8, 8]
+    np.testing.assert_array_equal(k0, k1)
+
+
+@pytest.mark.parametrize("nGrid", [16, 15])
+def test_stacked_lyal_kernel_has_no_hole_at_source(nGrid):
+    from beorn.painting.helpers import SOURCE_CELL_RADIUS, stacked_lyal_kernel
+    rr, prof = _extended_profile()
+    L = 16.0
+    k = stacked_lyal_kernel(rr, prof, L, nGrid, nGrid_min=16)
+    c = nGrid // 2
+    assert np.all(np.isfinite(k))
+    assert k[c, c, c] == k.max()
+    dx = L / nGrid
+    assert k[c, c, c] >= 1 / (SOURCE_CELL_RADIUS * dx) ** 2
+
+
+def test_stacked_T_kernel_has_no_hole_at_source():
+    from beorn.painting.helpers import stacked_T_kernel
+    rr = np.logspace(-2, 2, 500)
+    T = np.where(rr < 10, 1e3 / (1 + rr), 0.0)
+    k = stacked_T_kernel(rr, T, 16.0, 16, nGrid_min=16)
+    assert np.all(np.isfinite(k)) and k[8, 8, 8] == k.max() > 0

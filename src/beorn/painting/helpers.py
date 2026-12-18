@@ -209,21 +209,39 @@ def fft_convolve_periodic(
     raise ValueError(f"Unknown backend '{backend}'. Supported: 'numpy', 'jax', 'torch'.")
 
 
-def profile_to_3Dkernel(profile: callable, nGrid: int, LB: float) -> np.ndarray:
+# Radius, in units of the cell size, at which a 1/r^2 profile equals its average over a sphere with the
+# volume of one cell: the sphere radius is a = (3 / 4pi)^(1/3) dx and <1/r^2> = 3 / a^2 = 1 / (a / sqrt(3))^2.
+SOURCE_CELL_RADIUS = (3 / (4 * np.pi)) ** (1 / 3) / np.sqrt(3)
+
+
+def profile_to_3Dkernel(profile: callable, nGrid: int, LB: float, r_centre: float = None) -> np.ndarray:
     """Embed a radial 1D profile into a centered 3D grid kernel.
 
     Args:
         profile (callable): Callable accepting a radius array and returning the profile values.
         nGrid (int): Number of grid cells per axis.
         LB (float): Box size in comoving units (cMpc/h) used to build the grid extents.
+        r_centre (float, optional): Radius, in units of the cell size ``LB / nGrid``, at which the profile
+            is evaluated for the source's own cell (r = 0). Default None evaluates it at r = 0, which is
+            right for a step such as an ionized sphere. Profiles that diverge at r = 0, or that are
+            defined only above some minimum radius (an ``interp1d`` with ``fill_value=0`` returns 0 at
+            r = 0), need a representative radius instead, e.g. :data:`SOURCE_CELL_RADIUS`.
 
     Returns:
         numpy.ndarray: 3D kernel of shape ``(nGrid, nGrid, nGrid)`` with the profile centered.
+
+    The kernel is sampled at the cell centres ``x_i = (i - nGrid // 2) * LB / nGrid``, so r = 0 falls
+    exactly on index ``nGrid // 2``, the element that :func:`numpy.fft.ifftshift` moves to index 0 in
+    :func:`fft_convolve_periodic` and :func:`fourier_multiply_kernel`. (A ``linspace(-LB/2, LB/2, nGrid)``
+    grid has spacing ``LB / (nGrid - 1)`` and, for even nGrid, no r = 0 point, which shifted every
+    painted profile by half a cell along each axis.)
     """
-    x = np.linspace(-LB / 2, LB / 2, nGrid)
+    x = (np.arange(nGrid) - nGrid // 2) * (LB / nGrid)
     # y, z will be the same.
     rx, ry, rz = np.meshgrid(x, x, x, sparse=True)
     rgrid = np.sqrt(rx ** 2 + ry ** 2 + rz ** 2)
+    if r_centre is not None:
+        rgrid[nGrid // 2, nGrid // 2, nGrid // 2] = r_centre * LB / nGrid
     kern = profile(rgrid)
     assert np.all(np.isfinite(kern)), "Profile function returned non-finite values."
     return kern
@@ -275,7 +293,12 @@ def stacked_lyal_kernel(rr_al, lyal_array, LBox, nGrid, nGrid_min):
 
     incr_rez = np.asarray(np.arange(0, nGrid) * nGrid_min / nGrid, int)  ## indices to then add
 
-    kernel_xal_HM = profile_to_3Dkernel(profile_xal_HM, nGrid, LBox) + stacked_xal_ker[incr_rez, incr_rez, incr_rez]
+    # The source's own cell is evaluated at SOURCE_CELL_RADIUS: the profile is defined only from rr[0] > 0
+    # and interp1d returns 0 below it, which would leave a hole at the source (r = 0 is a cell centre).
+    kernel_xal_HM = (
+        profile_to_3Dkernel(profile_xal_HM, nGrid, LBox, r_centre=SOURCE_CELL_RADIUS)
+        + stacked_xal_ker[incr_rez, incr_rez, incr_rez]
+    )
 
     return kernel_xal_HM
 
@@ -328,6 +351,11 @@ def stacked_T_kernel(rr_T, T_array, LBox, nGrid, nGrid_min):
 
     incr_rez = np.asarray(np.arange(0, nGrid) * nGrid_min / nGrid, int)  ## indices to then add
 
-    kernel_T_HM = profile_to_3Dkernel(profile_T_HM, nGrid, LBox) + stacked_T_ker[incr_rez, incr_rez, incr_rez]
+    # The source's own cell is evaluated at SOURCE_CELL_RADIUS: the profile is defined only from rr[0] > 0
+    # and interp1d returns 0 below it, which would leave a hole at the source (r = 0 is a cell centre).
+    kernel_T_HM = (
+        profile_to_3Dkernel(profile_T_HM, nGrid, LBox, r_centre=SOURCE_CELL_RADIUS)
+        + stacked_T_ker[incr_rez, incr_rez, incr_rez]
+    )
 
     return kernel_T_HM

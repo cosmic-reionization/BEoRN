@@ -1161,23 +1161,19 @@ class PaintingCoordinator:
 
         fa_xHII = None
         if "Grid_xHII" in store_grids:
-            x_HII_profile = np.zeros(len(radial_grid))
-            x_HII_profile[radial_grid < R_bubble / (1 + z)] = 1
-            profile_fn = interp1d(radial_grid * (1 + z), x_HII_profile, bounds_error=False, fill_value=(1, 0))
-            kernel = profile_to_3Dkernel(profile_fn, nGrid, LBox)
-            if np.any(kernel > 0):
-                renorm = (
-                    _trapz(x_HII_profile * 4 * np.pi * radial_grid ** 2, radial_grid)
-                    / (LBox / (1 + z)) ** 3 / np.mean(kernel)
-                )
-                fa_xHII = fourier_multiply_kernel(fa_halo, kernel, backend=fft_backend, workers=fft_workers) * renorm
-            else:
-                # Bubble smaller than a cell — represent direct halo weighting in Fourier space.
-                scale = (
-                    _trapz(x_HII_profile * 4 * np.pi * radial_grid ** 2, radial_grid)
-                    / (LBox / nGrid / (1 + z)) ** 3
-                )
-                fa_xHII = fa_halo * scale
+            # The ionized region of a halo is a sphere of comoving radius R_bubble (cMpc/h). Its kernel is
+            # the step r < R_bubble at the cell centres: interpolating the step on the coarse log-spaced
+            # radial_grid smeared its edge over ~one grid interval, so the renormalisation below then
+            # painted the interior at x_HII != 1 (e.g. 0.93 for R = 8 cMpc).
+            R_com = float(np.squeeze(R_bubble))
+            kernel = profile_to_3Dkernel(lambda r: (r < R_com).astype(float), nGrid, LBox)
+            # Renormalise to the exact bubble volume (4/3 pi R^3), so that painting conserves the ionized
+            # volume of the 1D solution: only the mismatch between the number of cells inside the sphere
+            # and its volume is absorbed (the trapezoid rule on radial_grid used before was biased by up
+            # to ~+-10%, #59). r = 0 is always a cell centre, so kernel > 0 also for sub-cell bubbles.
+            bubble_volume = 4 / 3 * np.pi * R_com ** 3
+            renorm = bubble_volume / LBox ** 3 / np.mean(kernel)
+            fa_xHII = fourier_multiply_kernel(fa_halo, kernel, backend=fft_backend, workers=fft_workers) * renorm
 
         fa_lyal = None
         if "Grid_xal" in store_grids:
