@@ -163,3 +163,38 @@ def clumping_factor(parameters: Parameters, z):
         raise ValueError(f"Unknown clumping_model {model!r}: use 'constant', one of "
                          f"{sorted(CLUMPING_MODELS)} or a callable C(z).")
     return CLUMPING_MODELS[name](z)
+
+
+def mfp_length(parameters: Parameters, z):
+    """Length scale of the photon sinks in comoving Mpc/h: ``solver.R_max`` for
+    ``solver.mfp_model = 'constant'``, or ``solver.mfp_model(z)`` for a callable (e.g. a mean free
+    path lambda_mfp(z)). Returns ``inf`` for ``'none'``.
+
+    Args:
+        parameters (Parameters): Model parameters container.
+        z (float or array): Redshift.
+
+    Returns:
+        float or array: Length scale in cMpc/h.
+    """
+    model = parameters.solver.mfp_model
+    if callable(model):
+        return model(z)
+    name = str(model).lower()
+    if name == 'none':
+        return np.inf
+    if name == 'constant':
+        if parameters.solver.R_max is None:
+            raise ValueError("solver.mfp_model = 'constant' needs solver.R_max (cMpc/h).")
+        return parameters.solver.R_max
+    raise ValueError(f"Unknown mfp_model {model!r}: use 'none', 'constant' (with R_max) or a callable lambda(z).")
+
+
+
+def mfp_cut(parameters: Parameters) -> str:
+    """How the photon-sink length limits the bubble growth, ``'hard'`` or ``'exp'``
+    (``solver.mfp_cut``, see :class:`beorn.structs.parameters.SolverParameters`)."""
+    cut = parameters.solver.mfp_cut
+    if cut not in ('hard', 'exp'):
+        raise ValueError(f"Unknown mfp_cut {cut!r}: use 'hard' or 'exp'.")
+    return cut

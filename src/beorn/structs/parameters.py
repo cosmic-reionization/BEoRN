@@ -197,6 +197,23 @@ class SolverParameters:
     pseudo-clumping without photoheating), see :data:`beorn.astro.CLUMPING_MODELS`, or any callable ``C(z)``.
     A callable enters the profile cache hash through its source code."""
 
+    mfp_model: Union[str, Callable] = 'none'
+    """Photon sinks that limit how far ionizing photons travel from a source (unresolved absorbers such as
+    Lyman-limit systems). ``'none'`` (default): no limit. ``'constant'``: a constant length ``R_max``.
+    A callable ``L(z)`` returns the length in comoving Mpc/h, e.g. a mean free path lambda_mfp(z).
+    How the length limits the bubble growth is set by ``mfp_cut``. A callable enters the profile cache hash
+    through its source code."""
+
+    R_max: float = None
+    """Maximum comoving bubble radius in **cMpc/h** (BEoRN's internal units, not cMpc), used when
+    ``mfp_model = 'constant'``."""
+
+    mfp_cut: Literal['hard', 'exp'] = 'hard'
+    """How the photon-sink length L limits the bubble growth. ``'hard'``: photons do not travel beyond L,
+    so a bubble stops growing at R = L and the excess photons are lost, while recombinations can still
+    shrink it (C2Ray's truncation sphere, LLS type 3). ``'exp'``: the photons that reach the bubble edge
+    are attenuated as exp(-R / L), for L a mean free path."""
+
     z_decoupling: int = 135
     """Redshift at which the gas decouples from CMB and starts cooling adiabatically."""
 
@@ -419,6 +436,15 @@ class Parameters:
             return {}
         return {'clumping_model': str(model).lower()}
 
+    def _mfp_hash_entry(self) -> dict:
+        """Hash entry of the photon-sink parameters (solver.mfp_model, R_max, mfp_cut) for
+        the profile hashes. It is left out for the default 'none', so that existing profiles keep their hash."""
+        model = self.solver.mfp_model
+        if not callable(model) and str(model).lower() == 'none':
+            return {}
+        return {'mfp_model': inspect.getsource(model) if callable(model) else str(model).lower(),
+                'R_max': self.solver.R_max, 'mfp_cut': self.solver.mfp_cut}
+
     def profiles_hash(self) -> str:
         """Short MD5 hash of parameters that affect the 1D radiation profiles.
 
@@ -444,6 +470,7 @@ class Parameters:
             'z_source_start': self.solver.z_source_start,
             't_source_age': self.source.t_source_age,
             **self._clumping_model_hash_entry(),
+            **self._mfp_hash_entry(),
         }
         return hashlib.md5(str(d).encode()).hexdigest()[:8]
 
@@ -486,6 +513,7 @@ class Parameters:
             'z_source_start': self.solver.z_source_start,
             't_source_age': self.source.t_source_age,
             **self._clumping_model_hash_entry(),
+            **self._mfp_hash_entry(),
         }
         return hashlib.md5(str(d).encode()).hexdigest()[:8]
 
@@ -640,10 +668,15 @@ class Parameters:
 def _drop_default_new_fields(d: dict) -> dict:
     """Remove parameters added after caches were first written from a parameter dict, when they have
     their default value, so that the hashes of existing runs do not change. Their default values
-    reproduce the earlier behaviour (constant clumping, x_HI = 1 - x_HII)."""
+    reproduce the earlier behaviour (constant clumping, no photon sinks, x_HI = 1 - x_HII)."""
     solver, simulation = d.get('solver', {}), d.get('simulation', {})
+    drop = set()
     if isinstance(solver.get('clumping_model'), str) and solver['clumping_model'].lower() == 'constant':
-        d['solver'] = {k: v for k, v in solver.items() if k != 'clumping_model'}
+        drop.add('clumping_model')
+    if isinstance(solver.get('mfp_model'), str) and solver['mfp_model'].lower() == 'none':
+        drop |= {'mfp_model', 'R_max', 'mfp_cut'}
+    if drop:
+        d['solver'] = {k: v for k, v in solver.items() if k not in drop}
     if simulation.get('x_HI_residual', None) == 0:
         d['simulation'] = {k: v for k, v in simulation.items() if k != 'x_HI_residual'}
     return d

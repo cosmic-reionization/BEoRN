@@ -21,7 +21,7 @@ from ..structs.radiation_profiles import RadiationProfiles, RadiationProfilesFSt
 from .. import constants
 # TODO: replace these unit conversions by astropy units
 from ..constants import m_p_in_Msun, km_per_Mpc, h_eV_sec, cm_per_Mpc, E_HI, E_HeI, kb_eV_per_K, rhoc0
-from ..astro import f_Xh, f_star_Halo, eps_xray, clumping_factor
+from ..astro import f_Xh, f_star_Halo, eps_xray, clumping_factor, mfp_length, mfp_cut
 from .helpers import Ngdot_ion, rho_alpha_profile, cum_optical_depth
 from .massaccretion import mass_accretion
 from copy import deepcopy
@@ -274,6 +274,13 @@ class RadiationProfileSolver:
         # clumping factor C(z), constant by default (solver.clumping_model); evaluated once here so that
         # an unknown model fails before the integration
         clumping_factor(self.parameters, self.z_bins)
+        # photon sinks (solver.mfp_model) with length L(z): bubbles stop growing at R = L ('hard'), or the
+        # photons reaching the bubble edge are attenuated as exp(-R / L) ('exp')
+        mfp_model = self.parameters.solver.mfp_model
+        photon_sinks = callable(mfp_model) or str(mfp_model).lower() != 'none'
+        if photon_sinks:
+            cut = mfp_cut(self.parameters)
+            mfp_length(self.parameters, self.z_bins[0])
 
         # physical_baryon_density = baryon_density / a**3 is an exact analytic
         # formula; computing it via interp1d of pre-tabulated values introduces
@@ -289,7 +296,16 @@ class RadiationProfileSolver:
             # logger.debug(f"{photon_number.shape=}, {volume.shape=}")
             volume = volume.reshape(photon_number.shape)
             clumping = clumping_factor(self.parameters, z)
-            return km_per_Mpc / (hubble(z, self.parameters) * a) * (photon_number / baryon_density - alpha_HII(1e4) * clumping / cm_per_Mpc ** 3 * h0 ** 3 * baryon_number * volume).flatten()  # eq 65 from barkana and loeb
+            if photon_sinks:
+                radius = (3 * np.clip(volume, 0, None) / (4 * np.pi)) ** (1 / 3)
+                length = mfp_length(self.parameters, z)
+                if cut == 'exp':
+                    photon_number = photon_number * np.exp(-radius / length)
+            dVdt = km_per_Mpc / (hubble(z, self.parameters) * a) * (photon_number / baryon_density - alpha_HII(1e4) * clumping / cm_per_Mpc ** 3 * h0 ** 3 * baryon_number * volume)  # eq 65 from barkana and loeb
+            if photon_sinks and cut == 'hard':
+                # beyond R = L the photons are lost: the bubble no longer grows, but can still recombine
+                dVdt = np.where(radius >= length, np.minimum(dVdt, 0), dVdt)
+            return dVdt.flatten()
 
         # the time dependence will be given by the redshifts (added later)
         volume_shape = (self.parameters.solver.halo_mass_nbin - 1, len(self.parameters.solver.halo_mass_accretion_alpha) - 1)
@@ -378,6 +394,12 @@ class RadiationProfileSolver:
                 f"Check the diagnostic WARNING above for the NaN source."
             )
         bubble_volume.clip(min = 0, out = bubble_volume)
+        if photon_sinks and cut == 'hard':
+            # the integrator can step past R = L: cap each bubble at the largest L reached so far (L itself
+            # for a constant R_max). A bubble that grew while L was larger is kept, and only recombines.
+            length_cap = np.maximum.accumulate(np.broadcast_to(mfp_length(self.parameters, self.z_bins), self.z_bins.shape))
+            np.minimum(bubble_volume.reshape((-1, scale_factors.size)), 4 * np.pi / 3 * length_cap ** 3,
+                       out = bubble_volume.reshape((-1, scale_factors.size)))
 
         # since solve_ivp works with 1d arrays we have a flattened version currently, where the last axis is the "time"
         # even though the computation was made using the scale factors they have the same order as the redshifts. We keep them in the last axis, to match the other profiles
