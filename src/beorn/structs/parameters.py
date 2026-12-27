@@ -196,6 +196,8 @@ class SourceParameters:
 
     stellar_seeding_threshold: float = 1e6
 
+    z_seed_min: float = 8.0
+
     BH_spectral_index: float = 1.5
 
     e_r: float = 0.1
