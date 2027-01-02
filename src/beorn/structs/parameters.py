@@ -213,6 +213,9 @@ class SourceParameters:
     soft L_X emitted around each node, and the painter multiplies them with each halo's
     luminosity history from the merger tree (loader.bh_tree_luminosity)."""
 
+    #UV
+    BH_UV_al = 2.0
+
 @dataclass(slots = True)
 class SolverParameters:
     """

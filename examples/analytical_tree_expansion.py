@@ -85,18 +85,20 @@ parameters.source.p_merge = 0.5
 parameters.source.stellar_seeding_threshold = 1e6
 
 descendant_halo_mass_max = 10**(10.5)
-descendant_halo_mass_min = 10**(9.75)
-desendant_halo_mass_N = 4
-z_max = 20
+descendant_halo_mass_min = 1.5*10**(9)
+desendant_halo_mass_N = 1
+z_max = 30
 z_start = 8
 
 
-new_halo_mass_min = 1e6
+new_halo_mass_min = 1e5
 
 descendant_halo_masses = np.logspace(np.log10(descendant_halo_mass_min),np.log10(descendant_halo_mass_max),desendant_halo_mass_N)
 def compute_merger_tree(descendant_halo_mass,z_max,z0):
     #calculate main branch
     Mtree_sim = merger_trees.MergerTree(descendant_halo_mass,z0,z_max,new_halo_mass_min)
+    Mtree_sim.h = 0.67
+
     Mtree_sim.run(verbose=False)
 
     z_tree = np.array(Mtree_sim.main_branch_history['redshift'].tolist())
@@ -115,7 +117,7 @@ def compute_merger_tree(descendant_halo_mass,z_max,z0):
         short_idx = np.where(nearest_long == i)[0]
 
         for j in short_idx:
-            if M_sub[j] > 1e6:
+            if M_sub[j] > new_halo_mass_min*10:
                 subhist = compute_merger_tree(M_sub[j], z_max, z_sub[j])
                 whole_history.append(subhist)
             else:

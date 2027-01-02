@@ -545,3 +545,25 @@ def plot_bh_main_branches(tree_cache, bh_tree_masses, snapshot_redshifts, parame
     fig.colorbar(mpl.cm.ScalarMappable(norm=norm, cmap=cmap), ax=axes,
                  label=rf"$\log_{{10}}({what} / M_\odot)$ at $z = {z_snap[snapshot]:.2f}$")
     return fig, axes, roots
+
+
+
+def Ngdot_ion_BH(M_BH, parameters, f_pl=0.5):
+    """Ionizing photons/s from one BH of mass M_BH [Msun]."""
+
+    f0 = parameters.source.f0
+    alpha = parameters.source.BH_UV_al
+    f_esc = parameters.source.f_esc
+    E_max = 200.0
+    eV = 1.602176634e-12                       # erg
+    kT = 1e3 * M_BH**-0.25                     # eV
+    E = np.geomspace(1e-4 * kT, 1e5, 4000)     # eV
+    T = np.geomspace(1e-4 * kT, kT, 400)
+    x = np.minimum(E[:, None] / T, 700)
+    disc = np.trapezoid(T**(-11/3) * E[:, None]**3 / np.expm1(x), T, axis=1)
+    pl = np.where(E >= kT, E**-alpha, 0.0)
+    shape = ((1 - f_pl) * disc / np.trapezoid(disc, E)
+             + f_pl * pl / np.trapezoid(pl, E))           # integrates to 1
+    L_bol = f0 * L_EDD_PER_MSUN * M_BH                    # erg/s
+    ion = (E >= 13.6) & (E <= E_max)
+    return f_esc * L_bol / eV * np.trapezoid(shape[ion] / E[ion], E[ion])
